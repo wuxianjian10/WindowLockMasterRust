@@ -5,4 +5,5 @@
 /probe-data/
 /artifacts/
 /.backend-check/
-/*.log
+/.superpowers/
+/docs/progress.md
