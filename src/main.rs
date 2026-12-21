@@ -3,6 +3,7 @@ mod backend;
 mod tray;
 mod hotkeys;
 mod presentation;
+mod taskbar_intent;
 mod ui;
 use std::path::PathBuf;
 fn main() {

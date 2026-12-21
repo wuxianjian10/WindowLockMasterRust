@@ -7,7 +7,7 @@ use windows::Win32::{
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 use windows_core::{HSTRING, Interface, PCWSTR, Result};
-use window_lock_master_rust::placement::{find_monitor, fit_frame, monitor_info, MonitorDevice};
+use window_lock_master_rust::placement::{content_size_for_work_area, find_monitor, fit_frame, monitor_info, MonitorDevice};
 
 const ICON_ID: usize = 101;
 
@@ -82,10 +82,7 @@ impl Placement {
         // select the neighbouring monitor before WinUI runs its first layout.
         placement.set_frame(fit_frame(RECT { right: 900, bottom: 660, ..Default::default() }, work, true))?;
         placement.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let scale = f64::from(placement.dpi) / 96.0;
-        let width = f64::from(work.right - work.left) / scale;
-        let height = f64::from(work.bottom - work.top) / scale;
-        window.set_size((width - 32.0).clamp(1.0, 1080.0), (height - 65.0).clamp(1.0, 790.0));
+        let size=content_size_for_work_area(work,placement.dpi);window.set_size(size.0,size.1);
         Ok(placement)
     }
 

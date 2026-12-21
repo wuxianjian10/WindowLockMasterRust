@@ -3,6 +3,7 @@ use windows_core::{Interface,HSTRING,IInspectable};
 use naui_windows::{Ui,Widget};
 use naui_winui3::Microsoft::UI::Xaml::{self as x, Controls::*, Markup::XamlReader, FrameworkElement,UIElement,RoutedEventHandler};
 use crate::backend::{self,Backend,Command,Snapshot,WindowRow};
+use crate::taskbar_intent::{TaskbarIntentStore,should_consume_taskbar_activation};
 
 #[derive(Clone)] struct Native(UIElement);
 impl Widget for Native { fn native_element(&self)->UIElement {self.0.clone()} fn boxed_clone(&self)->Box<dyn Widget>{Box::new(self.clone())} }
@@ -117,6 +118,8 @@ pub fn build(ui:&Ui,backend:Backend,smoke:bool,readonly:bool,data:&Path)->window
  {let v=view.clone();let sort:ComboBox=element(&root,"Sort")?;let combo=sort.clone();sort.SelectionChanged(&selection_changed(move ||{let mut v=v.borrow_mut();v.sort=combo.SelectedIndex()?;v.reset_order();let s=v.snapshot.clone();v.refresh(s)?;Ok(())}))?;}
  {let check:CheckBox=element(&root,"Autostart")?;let c=check.clone();let tx=backend.tx.clone();check.Click(&routed(move ||{let enabled=c.IsChecked().and_then(|b|b.Value()).unwrap_or(false);let _=tx.send(Command::SetAutostart(enabled));Ok(())}))?;}
  let mut placement = crate::presentation::Placement::new(&window, readonly)?;
+ let taskbar_store=TaskbarIntentStore::default();
+ let _taskbar_hook=crate::taskbar_intent::start(taskbar_store.clone());
  crate::presentation::apply_icon(placement.hwnd)?;
  window.show();
  placement.fit(true)?;
@@ -125,6 +128,8 @@ pub fn build(ui:&Ui,backend:Backend,smoke:bool,readonly:bool,data:&Path)->window
  for name in ["Microsoft.UI.Xaml.dll","Microsoft.WindowsAppRuntime.dll"] {unsafe {use windows::Win32::System::LibraryLoader::{GetModuleHandleW,GetModuleFileNameW};let wide=name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();if let Ok(module)=GetModuleHandleW(windows_core::PCWSTR(wide.as_ptr())){let mut path=[0u16;4096];let n=GetModuleFileNameW(Some(module),&mut path);log(data,&format!("MODULE {name}={}",String::from_utf16_lossy(&path[..n as usize])));}}}
  let stopped=Arc::new(AtomicBool::new(false));let stop=stopped.clone();let tx=backend.tx.clone();let close_window=window.clone();window.on_close_request(move||{if smoke{stop.store(true,Ordering::Relaxed);let _=tx.send(Command::Shutdown);naui_core::CloseResponse::Close}else{if let Ok(native)=close_window.native_window().cast::<naui_winui3::IWindowNative>(){unsafe{if let Ok(hwnd)=native.WindowHandle(){let _=windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd,windows::Win32::UI::WindowsAndMessaging::SW_HIDE);}}}naui_core::CloseResponse::KeepOpen}});
  let ticks=Rc::new(Cell::new(0u32));let tick_count=ticks.clone();let u=ui.clone();let win=window.clone();let path=PathBuf::from(data);let snapshot=backend.snapshot.clone();let stop_ui=stopped.clone();let tray=if smoke{None}else{Some(crate::tray::start(Some(placement.hwnd)))};
+ let previous_hidden=Rc::new(Cell::new(false));
+ let previous_hidden_for_tick=previous_hidden.clone();
  let channel = ui.tasks().channel(move |()| {
      let snapshot = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
      if let Err(error) = view.borrow_mut().refresh(snapshot) {
@@ -132,6 +137,14 @@ pub fn build(ui:&Ui,backend:Backend,smoke:bool,readonly:bool,data:&Path)->window
      }
      if let Err(error) = placement.update(false) {
          log(&path, &format!("PLACEMENT_ERROR {error}"));
+     }
+     let foreground=unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()};
+     let hidden_or_iconic=!unsafe{windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(placement.hwnd)}.as_bool()||unsafe{windows::Win32::UI::WindowsAndMessaging::IsIconic(placement.hwnd)}.as_bool();
+     let was_hidden_or_iconic=previous_hidden_for_tick.get();
+     previous_hidden_for_tick.set(hidden_or_iconic);
+     let intent=taskbar_store.latest();
+     if should_consume_taskbar_activation(intent.as_ref(),foreground==placement.hwnd,was_hidden_or_iconic,std::time::Instant::now()) {
+         if let Some(intent)=taskbar_store.take_if_fresh(std::time::Instant::now()) {let device=intent.monitor.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();let mut buf=[0u16;32];for(i,v)in device.into_iter().take(32).enumerate(){buf[i]=v;}match placement.move_to(&win,buf){Ok(())=>log(&path,&format!("TASKBAR_MOVE {}",intent.monitor)),Err(error)=>log(&path,&format!("TASKBAR_MOVE_ERROR {}",error))};}
      }
      if let Some(tray) = &tray {
          while let Ok(action) = tray.rx.try_recv() {

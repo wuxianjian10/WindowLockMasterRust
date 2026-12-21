@@ -49,6 +49,7 @@ pub fn fit_frame(frame: RECT, work: RECT, center: bool) -> RECT {
         .clamp(work.top, work.top + work_height - height);
     RECT { left, top, right: left + width, bottom: top + height }
 }
+pub fn content_size_for_work_area(work: RECT, dpi: u32) -> (f64,f64) { let scale=f64::from(dpi.max(96))/96.0; let w=f64::from((work.right-work.left).max(1))/scale; let h=f64::from((work.bottom-work.top).max(1))/scale; ((w-32.0).clamp(1.0,1080.0),(h-65.0).clamp(1.0,790.0)) }
 
 #[cfg(test)]
 mod tests {
@@ -75,4 +76,6 @@ mod tests {
         let frame = rect(300, 110, 1200, 800);
         assert_eq!(fit_frame(frame, work, false), frame);
     }
+    #[test] fn compact_work_area_returns_positive_dip_size(){let s=content_size_for_work_area(rect(0,0,640,440),144);assert!(s.0>0.&&s.1>0.&&s.0<=1080.&&s.1<=790.);}
+    #[test] fn normal_work_area_caps_content(){assert_eq!(content_size_for_work_area(rect(0,0,2048,1104),96),(1080.,790.));}
 }
