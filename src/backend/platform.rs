@@ -35,6 +35,7 @@ pub struct Snapshot {
     pub revision: u64,
 }
 pub enum Command {
+    TaskbarMove(isize,u32,String,Instant,Option<windows::Win32::Foundation::POINT>),
     Move(Vec<isize>, String), Lock(Vec<isize>), Unlock(Vec<isize>), Restore(Vec<isize>),
     ToggleTopmost(isize), AddBlacklist(String), RemoveBlacklist(String), MouseLock(Option<String>),
     UnlockAll, CancelPending(Vec<isize>), Refresh, SetAutostart(bool), Shutdown,
@@ -92,11 +93,33 @@ impl Controller {
             if self.dirty || event_refresh || last_refresh.elapsed() >= REFRESH_INTERVAL { self.refresh(); last_refresh = Instant::now(); }
             self.step_tasks();
         }
+        if self.mouse_target.take().is_some(){self.apply_mouse(None);}
         if let Some(event) = self.event_thread.take() { event.stop(); }
-        if !self.readonly { self.apply_mouse(None); }
     }
     fn command(&mut self, command: Command) {
         match command {
+            Command::TaskbarMove(id,pid,target,clicked,recall) => {
+                let hwnd=HWND(id as *mut _);
+                if self.readonly || clicked.elapsed()>Duration::from_millis(1500) {return;}
+                let Some((row,state))=window_row(hwnd,&self.monitors,&self.blacklist,&self.locks) else{return};
+                if row.blacklisted || state.process_id!=pid || row.monitor==target || !self.monitors.iter().any(|m|m.id==target){return;}
+                if let Some(point)=recall {
+                    if !matches_task_button(point,&row.title) || clicked.elapsed()>Duration::from_millis(1500)
+                        || process_identity(hwnd)!=Some((pid,state.process_created)){return;}
+                    if unsafe{IsIconic(hwnd)}.as_bool() {
+                        unsafe{let _=ShowWindow(hwnd,SW_RESTORE);}
+                        let Some(restored)=self.read_window_state(id) else{return};
+                        if restored.minimized || (restored.process_id,restored.process_created)!=(pid,state.process_created){return;}
+                        unsafe{let _=windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);}
+                    } else if unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()}!=hwnd {return;}
+                } else if state.minimized || unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()}!=hwnd {return;}
+                let key=scheduler::TaskId(id);
+                self.tasks.submit(key,scheduler::Action::move_to(&target));
+                if let Some(mut task)=self.tasks.take(key){
+                    if task.process_id==0 {task.process_id=pid;task.process_created=state.process_created;}
+                    self.tasks.put(task);
+                }
+            }
             Command::Move(ids, target) => for id in ids { self.submit_move(id, target.clone(), false); },
             Command::Lock(ids) => for id in ids { self.submit_lock(id); },
             Command::Unlock(ids) => {for id in ids {self.remove_rule(id);self.locks.remove(&id);self.lock_identity.remove(&id);self.deferred_locks.remove(&id);self.tasks.cancel(scheduler::TaskId(id));} self.save_config();},
@@ -584,4 +607,53 @@ unsafe extern "system" fn event_callback(_: HWINEVENTHOOK, event: u32, hwnd: HWN
         if !duplicate && q.len() < 1024 { q.push(WindowEvent { event, hwnd: id }); }
     }
     EVENT_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+// Explorer owns taskbar HWNDs, not the target app. For a minimize toggle,
+// require a unique running button matching the old HWND's title, at the
+// recorded click point. UI Automation runs off the input and WinUI threads.
+fn single_button(name:&str, title:&str)->bool {
+    let title=title.trim();
+    if title.is_empty(){return false;}
+    matches!(name.trim().strip_prefix(title),Some(""|" - 1 个运行窗口"|" - 1 running window"|" - 1 open window"))
+}
+fn matches_task_button(point:windows::Win32::Foundation::POINT,title:&str)->bool {
+    use windows::Win32::{System::Com::*,UI::{Accessibility::*,WindowsAndMessaging::{WindowFromPoint,GetClassNameW}}};
+    unsafe fn check(point:windows::Win32::Foundation::POINT,title:&str)->windows_core::Result<bool>{
+        let bar=GetAncestor(WindowFromPoint(point),GA_ROOT);
+        let mut buf=[0u16;80];let len=GetClassNameW(bar,&mut buf);
+        if !matches!(String::from_utf16_lossy(&buf[..len.max(0) as usize]).as_str(),"Shell_TrayWnd"|"Shell_SecondaryTrayWnd"){return Ok(false);}
+        let mut rect=RECT::default();GetWindowRect(bar,&mut rect)?;
+        if rect.right<=rect.left || rect.bottom<=rect.top{return Ok(false);}
+        let auto:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)?;
+        let host=auto.ElementFromHandle(bar)?;let bounds=host.CurrentBoundingRectangle()?;
+        let x=bounds.left+i32::try_from(i64::from(point.x-rect.left)*i64::from(bounds.right-bounds.left)/i64::from(rect.right-rect.left)).unwrap_or_default();
+        let y=bounds.top+i32::try_from(i64::from(point.y-rect.top)*i64::from(bounds.bottom-bounds.top)/i64::from(rect.bottom-rect.top)).unwrap_or_default();
+        let cond=auto.CreateTrueCondition()?;
+        let items=host.FindAll(TreeScope_Descendants,&cond)?;
+        let mut found=false;
+        for i in 0..items.Length()? {
+            let item=items.GetElement(i)?;
+            let Ok(r)=item.CurrentBoundingRectangle() else{continue};
+            if x<r.left || x>=r.right || y<r.top || y>=r.bottom {continue;}
+            if item.CurrentClassName()?.to_string()!="Taskbar.TaskListButtonAutomationPeer" {continue;}
+            if item.CurrentAutomationId()?.is_empty(){return Ok(false);}
+            if found || item.CurrentIsOffscreen()?.as_bool() || !single_button(&item.CurrentName()?.to_string(),title){return Ok(false);}
+            found=true;
+        }
+        Ok(found)
+    }
+    unsafe{
+        if CoInitializeEx(None,COINIT_MULTITHREADED).is_err(){return false;}
+        let matched=check(point,title).unwrap_or(false);
+        CoUninitialize();matched
+    }
+}
+#[cfg(test)]
+mod recall_button_tests {
+    #[test]fn reject_unrelated_and_grouped_buttons(){
+        assert!(super::single_button("纯粹直播 - 1 个运行窗口","纯粹直播"));
+        assert!(!super::single_button("纯粹直播 - 2 个运行窗口","纯粹直播"));
+        assert!(!super::single_button("其他窗口","纯粹直播"));
+        assert!(!super::single_button("纯粹直播助手","纯粹直播"));
+    }
 }
