@@ -1,6 +1,6 @@
 # WindowLockMaster Rust
 
-Rust 2.0.3 / Microsoft WinUI 3 窗口管理器。主程序、配置和单实例标识与旧 Python 版独立。
+Rust 2.0.4 / Microsoft WinUI 3 窗口管理器。主程序、配置和单实例标识与旧 Python 版独立。
 
 ## 使用
 

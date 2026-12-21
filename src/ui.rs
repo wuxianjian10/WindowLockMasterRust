@@ -119,7 +119,7 @@ pub fn build(ui:&Ui,backend:Backend,smoke:bool,readonly:bool,data:&Path)->window
  {let check:CheckBox=element(&root,"Autostart")?;let c=check.clone();let tx=backend.tx.clone();check.Click(&routed(move ||{let enabled=c.IsChecked().and_then(|b|b.Value()).unwrap_or(false);let _=tx.send(Command::SetAutostart(enabled));Ok(())}))?;}
  let mut placement = crate::presentation::Placement::new(&window, readonly)?;
  let taskbar_store=TaskbarIntentStore::default();
- let _taskbar_hook=crate::taskbar_intent::start(taskbar_store.clone());
+ let taskbar_hook=if smoke||readonly{None}else{Some(crate::taskbar_intent::start(taskbar_store.clone()))};
  crate::presentation::apply_icon(placement.hwnd)?;
  window.show();
  placement.fit(true)?;
@@ -128,9 +128,11 @@ pub fn build(ui:&Ui,backend:Backend,smoke:bool,readonly:bool,data:&Path)->window
  for name in ["Microsoft.UI.Xaml.dll","Microsoft.WindowsAppRuntime.dll"] {unsafe {use windows::Win32::System::LibraryLoader::{GetModuleHandleW,GetModuleFileNameW};let wide=name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();if let Ok(module)=GetModuleHandleW(windows_core::PCWSTR(wide.as_ptr())){let mut path=[0u16;4096];let n=GetModuleFileNameW(Some(module),&mut path);log(data,&format!("MODULE {name}={}",String::from_utf16_lossy(&path[..n as usize])));}}}
  let stopped=Arc::new(AtomicBool::new(false));let stop=stopped.clone();let tx=backend.tx.clone();let close_window=window.clone();window.on_close_request(move||{if smoke{stop.store(true,Ordering::Relaxed);let _=tx.send(Command::Shutdown);naui_core::CloseResponse::Close}else{if let Ok(native)=close_window.native_window().cast::<naui_winui3::IWindowNative>(){unsafe{if let Ok(hwnd)=native.WindowHandle(){let _=windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd,windows::Win32::UI::WindowsAndMessaging::SW_HIDE);}}}naui_core::CloseResponse::KeepOpen}});
  let ticks=Rc::new(Cell::new(0u32));let tick_count=ticks.clone();let u=ui.clone();let win=window.clone();let path=PathBuf::from(data);let snapshot=backend.snapshot.clone();let stop_ui=stopped.clone();let tray=if smoke{None}else{Some(crate::tray::start(Some(placement.hwnd)))};
- let previous_hidden=Rc::new(Cell::new(false));
- let previous_hidden_for_tick=previous_hidden.clone();
+ let last_taskbar_sequence=Rc::new(Cell::new(0u64));
+ let last_taskbar_sequence_for_tick=last_taskbar_sequence.clone();
+ let _keep_taskbar_hook=taskbar_hook;
  let channel = ui.tasks().channel(move |()| {
+     let _hook_alive=&_keep_taskbar_hook;
      let snapshot = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
      if let Err(error) = view.borrow_mut().refresh(snapshot) {
          log(&path, &format!("UI_REFRESH_ERROR {error}"));
@@ -140,10 +142,9 @@ pub fn build(ui:&Ui,backend:Backend,smoke:bool,readonly:bool,data:&Path)->window
      }
      let foreground=unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()};
      let hidden_or_iconic=!unsafe{windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(placement.hwnd)}.as_bool()||unsafe{windows::Win32::UI::WindowsAndMessaging::IsIconic(placement.hwnd)}.as_bool();
-     let was_hidden_or_iconic=previous_hidden_for_tick.get();
-     previous_hidden_for_tick.set(hidden_or_iconic);
      let intent=taskbar_store.latest();
-     if should_consume_taskbar_activation(intent.as_ref(),foreground==placement.hwnd,was_hidden_or_iconic,std::time::Instant::now()) {
+     if let Some(intent)=intent.as_ref() { if intent.sequence!=last_taskbar_sequence_for_tick.get() { last_taskbar_sequence_for_tick.set(intent.sequence); log(&path,&format!("TASKBAR_INTENT {}",intent.monitor)); } }
+     if should_consume_taskbar_activation(intent.as_ref(),foreground==placement.hwnd,hidden_or_iconic,std::time::Instant::now()) {
          if let Some(intent)=taskbar_store.take_if_fresh(std::time::Instant::now()) {let device=intent.monitor.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();let mut buf=[0u16;32];for(i,v)in device.into_iter().take(32).enumerate(){buf[i]=v;}match placement.move_to(&win,buf){Ok(())=>log(&path,&format!("TASKBAR_MOVE {}",intent.monitor)),Err(error)=>log(&path,&format!("TASKBAR_MOVE_ERROR {}",error))};}
      }
      if let Some(tray) = &tray {
